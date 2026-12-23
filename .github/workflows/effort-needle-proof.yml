@@ -1,0 +1,179 @@
+name: effort-needle-proof
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  BASE_SHA: d0209cfea01b29430096c7bda3bd3557d567ab24
+  HEAD_SHA: 405e0f695e54460996444c40677322a344d29f93
+  TEST_FILE: apps/android/app/src/test/java/ai/openclaw/app/ui/chat/ChatEffortPositionTest.kt
+
+jobs:
+  green-head:
+    name: green (fix head, full-dial test passes)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Checkout fix head at exact SHA
+        uses: actions/checkout@v4
+        with:
+          repository: shuisadev/openclaw
+          ref: ${{ env.HEAD_SHA }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Verify exact checkout
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$HEAD_SHA"
+          git log -1 --format='%H %an %s'
+          grep -n "180f + it \* 180f" apps/android/app/src/main/java/ai/openclaw/app/ui/chat/ChatScreen.kt
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24.22.1"
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: "12.15.0"
+
+      - name: Setup Android toolchain
+        id: android-toolchain
+        uses: ./.github/actions/setup-android-toolchain
+        with:
+          cache-mode: "off"
+          install-native-deps: "true"
+
+      - name: Run ChatEffortPositionTest on fix head
+        working-directory: apps/android
+        env:
+          JAVA_HOME: ${{ steps.android-toolchain.outputs.gradle-java-home }}
+        run: |
+          set -euo pipefail
+          ./gradlew --no-daemon :app:testPlayDebugUnitTest \
+            --tests 'ai.openclaw.app.ui.chat.ChatEffortPositionTest' \
+            2>&1 | tee "$RUNNER_TEMP/green-test.log"
+
+      - name: Summarize green results
+        if: always()
+        run: |
+          set -euo pipefail
+          report_dir=apps/android/app/build/test-results/testPlayDebugUnitTest
+          ls -la "$report_dir" || true
+          for f in "$report_dir"/TEST-*.xml; do
+            [ -f "$f" ] || continue
+            echo "== $f"
+            head -3 "$f"
+          done
+
+      - name: Upload green proof
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: green-head-${{ github.run_id }}
+          path: |
+            apps/android/app/build/test-results/testPlayDebugUnitTest
+            apps/android/app/build/reports/tests/testPlayDebugUnitTest
+            ${{ runner.temp }}/green-test.log
+          if-no-files-found: warn
+          retention-days: 14
+
+  red-base:
+    name: red (upstream base + same test, must fail 210 vs 225)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Checkout upstream base at exact SHA
+        uses: actions/checkout@v4
+        with:
+          repository: openclaw/openclaw
+          ref: ${{ env.BASE_SHA }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Verify exact checkout
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$BASE_SHA"
+          git log -1 --format='%H %s'
+          grep -n "180f + it \* 120f" apps/android/app/src/main/java/ai/openclaw/app/ui/chat/ChatScreen.kt
+
+      - name: Overlay updated test from fix head (production code untouched)
+        run: |
+          set -euo pipefail
+          git fetch --depth=1 https://github.com/shuisadev/openclaw.git "$HEAD_SHA"
+          git show "FETCH_HEAD:$TEST_FILE" > "$TEST_FILE"
+          git diff --stat
+          git diff -- "$TEST_FILE"
+          # Only the test file may differ from base.
+          test "$(git diff --name-only)" = "$TEST_FILE"
+          grep -n "180f + it \* 120f" apps/android/app/src/main/java/ai/openclaw/app/ui/chat/ChatScreen.kt
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24.22.1"
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: "12.15.0"
+
+      - name: Setup Android toolchain
+        id: android-toolchain
+        uses: ./.github/actions/setup-android-toolchain
+        with:
+          cache-mode: "off"
+          install-native-deps: "true"
+
+      - name: Run ChatEffortPositionTest on base, expect assertion failure
+        working-directory: apps/android
+        env:
+          JAVA_HOME: ${{ steps.android-toolchain.outputs.gradle-java-home }}
+        run: |
+          set -uo pipefail
+          ./gradlew --no-daemon :app:testPlayDebugUnitTest \
+            --tests 'ai.openclaw.app.ui.chat.ChatEffortPositionTest' \
+            2>&1 | tee "$RUNNER_TEMP/red-test.log"
+          status=${PIPESTATUS[0]}
+          echo "gradle exit status: $status"
+          if [ "$status" -eq 0 ]; then
+            echo "::error::expected the updated test to FAIL on upstream base, but gradle passed"
+            exit 1
+          fi
+          grep -q "ChatEffortPositionTest" "$RUNNER_TEMP/red-test.log"
+          grep -Eq "expected:<225\.0> but was:<210\.0>" "$RUNNER_TEMP/red-test.log" || {
+            echo "::error::expected 225.0 vs 210.0 assertion failure not found in log"
+            grep -n "AssertionError\|FAILED" "$RUNNER_TEMP/red-test.log" | head -20
+            exit 1
+          }
+          echo "RED confirmed: base code fails the full-dial expectation (210.0 != 225.0)"
+
+      - name: Summarize red results
+        if: always()
+        run: |
+          report_dir=apps/android/app/build/test-results/testPlayDebugUnitTest
+          ls -la "$report_dir" || true
+          for f in "$report_dir"/TEST-*.xml; do
+            [ -f "$f" ] || continue
+            echo "== $f"
+            grep -o 'tests="[0-9]*" skipped="[0-9]*" failures="[0-9]*" errors="[0-9]*"' "$f" || head -3 "$f"
+            grep -A2 "AssertionError" "$f" | head -10 || true
+          done
+
+      - name: Upload red proof
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: red-base-${{ github.run_id }}
+          path: |
+            apps/android/app/build/test-results/testPlayDebugUnitTest
+            apps/android/app/build/reports/tests/testPlayDebugUnitTest
+            ${{ runner.temp }}/red-test.log
+          if-no-files-found: warn
+          retention-days: 14
